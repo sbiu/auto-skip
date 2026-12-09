@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 开屏广告跳过服务（v1.3+，前台会话模型 + 延迟加载脉冲补扫 + 点击回查兜底）。
@@ -58,8 +59,9 @@ public class SkipService extends AccessibilityService {
     private static final long SESSION_GAP_MS = 1_200L;
     private static final long MIN_SCAN_INTERVAL_MS = 110L;
     private static final long MIN_SETTLE_MS = 100L;
-    /** 首帧内容事件可能比带 Activity 类名的 WINDOW_STATE_CHANGED 早到 ~25ms，未拿到类名时短暂退让，避免误触小程序内页面。 */
-    private static final long WAIT_ACTIVITY_CLASS_MS = 220L;
+    /** 首帧内容事件可能比带 Activity 类名的 WINDOW_STATE_CHANGED 早到（HyperOS 动画期可达 ~600ms），未拿到类名时短暂退让，避免误触小程序内页面。 */
+    private static final long WAIT_ACTIVITY_CLASS_MS = 700L;
+    private static final long FIRST_DELAYED_SCAN_MS = 240L;
     private static final int MAX_SCANS = 100;
     private static final int MAX_GESTURE_ATTEMPTS = 4;
     private static final long GESTURE_RETRY_MS = 360L;
@@ -76,7 +78,11 @@ public class SkipService extends AccessibilityService {
 
     /** 无障碍服务当前是否已连接（GuardService 看门狗用）。 */
     private static volatile boolean connected;
-    /** 最近一条无障碍事件的时间（uptimeMillis），用于诊断。 */
+    /** 最近一次服务连上的时间（elapsedRealtime），用于看门狗启动宽限期。 */
+    static volatile long connectedAt;
+    /** 连续探活失败标记：绑定在但系统不再派发事件/不返回窗口（如 Crashed services 僵尸态）。 */
+    private static volatile boolean probeBroken;
+    /** 最近一条无障碍事件的时间（elapsedRealtime），用于诊断与探活。 */
     static volatile long lastEventAt;
 
     private static volatile SkipService instance;
@@ -85,18 +91,54 @@ public class SkipService extends AccessibilityService {
         return connected && instance != null;
     }
 
-    /** 给 GuardService 探活：a11y 客户端假死时拿不到有效根节点（或只返回 0 子节点空壳）。 */
+    static boolean isProbeBroken() {
+        return probeBroken;
+    }
+
+    static void setProbeBroken(boolean broken) {
+        probeBroken = broken;
+    }
+
+    static boolean isHealthy() {
+        return isConnected() && !probeBroken;
+    }
+
+    /** 温和刷新服务订阅配置（不杀进程，避免触发系统的 Crashed services 僵尸断流）。 */
+    static void reapplyServiceInfo() {
+        SkipService s = instance;
+        if (s != null && connected) {
+            s.applyEnabled();
+        }
+    }
+
+    /**
+     * 给 GuardService 探活：判断无障碍 IPC 是否仍畅通。
+     * 不要求根节点必须有子节点（游戏/播放器/纯画布或切换瞬间可能为 0 子节点），
+     * 只要近期刚收到无障碍事件、拿到非空根节点、或 getWindows() 非空即视为存活。
+     */
     static boolean probeAlive() {
         SkipService s = instance;
-        if (s == null) {
+        if (s == null || !connected) {
             return false;
+        }
+        long last = lastEventAt;
+        if (last > 0 && SystemClock.elapsedRealtime() - last < 90_000L) {
+            return true;
         }
         try {
-            AccessibilityNodeInfo root = s.getRootInActiveWindow();
-            return isValidRoot(root);
-        } catch (Throwable t) {
-            return false;
+            if (s.getRootInActiveWindow() != null) {
+                return true;
+            }
+        } catch (Throwable ignored) {
         }
+        try {
+            List<AccessibilityWindowInfo> windows = s.getWindows();
+            if (windows != null && !windows.isEmpty()) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static boolean isValidRoot(AccessibilityNodeInfo root) {
@@ -107,12 +149,61 @@ public class SkipService extends AccessibilityService {
     private static final int CLICK_GESTURE = 1;
     private static final int CLICK_ACTION = 2;
 
+    /** 诊断信息全内存化，避免每次无障碍事件写 SharedPreferences 磁盘。 */
+    private static final AtomicInteger debugEventCount = new AtomicInteger(0);
+    private static volatile String debugLastEvent = "-";
+    private static volatile String debugSnapshot = "";
+
+    static int getDebugEventCount(Context context) {
+        int cur = debugEventCount.get();
+        if (cur == 0 && context != null) {
+            try {
+                int saved = context.getSharedPreferences(PREFS, MODE_PRIVATE).getInt("dbg_events", 0);
+                if (saved > 0) {
+                    debugEventCount.compareAndSet(0, saved);
+                    return debugEventCount.get();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return cur;
+    }
+
+    static String getDebugLastEvent(Context context) {
+        String s = debugLastEvent;
+        if ("-".equals(s) && context != null) {
+            try {
+                String saved = context.getSharedPreferences(PREFS, MODE_PRIVATE).getString("dbg_last", "-");
+                if (saved != null && !saved.isEmpty()) {
+                    return saved;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return s;
+    }
+
+    static String getDebugSnapshot(Context context) {
+        String s = debugSnapshot;
+        if ((s == null || s.isEmpty()) && context != null) {
+            try {
+                String saved = context.getSharedPreferences(PREFS, MODE_PRIVATE).getString("dbg_tree", "");
+                if (saved != null && !saved.isEmpty()) {
+                    return saved;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return s == null ? "" : s;
+    }
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Set<String> imePackages = new HashSet<>();
 
     // ---- 前台会话状态 ----
     private String foregroundPackage;
     private String foregroundClass;
+    private String inheritedClass;
     private String lastHitLabel;
     private long sessionStartedAt;
     private long lastAppEventAt;
@@ -126,6 +217,9 @@ public class SkipService extends AccessibilityService {
     private boolean clickedThisSession;
     private int snapshotNodeCount;
     private boolean receiverRegistered;
+    private boolean screenOffReceiverRegistered;
+    private boolean leftAppSinceEvent;
+    private boolean pulseActive;
 
     private int screenWidth;
     private int screenHeight;
@@ -138,6 +232,9 @@ public class SkipService extends AccessibilityService {
             long now = SystemClock.uptimeMillis();
             String rawActivePkg = getRawActiveWindowPackage();
             if (getPackageName().equals(rawActivePkg)) {
+                if ((actionAttempts > 0 || gestureAttempts > 0) && foregroundPackage != null) {
+                    recordOnce(foregroundPackage);
+                }
                 endSession();
                 return;
             }
@@ -145,10 +242,10 @@ public class SkipService extends AccessibilityService {
             // 桌面启动/近期任务动画期间 activeWindow 可能仍短暂报告为 com.miui.home，绝不因此 endSession() 误杀刚开启的扫描会话
             String activeAppPkg = (rawActivePkg != null && !isIgnoredPackage(rawActivePkg)) ? rawActivePkg : null;
             if (activeAppPkg != null && !activeAppPkg.equals(foregroundPackage)) {
-                startSession(activeAppPkg, now, true);
+                startSession(activeAppPkg, now, true, false);
             }
             scanInternal(now, null);
-            if (foregroundPackage != null && !clickedThisSession
+            if (foregroundPackage != null && !clickedThisSession && pulseActive
                     && now - sessionStartedAt < PULSE_WINDOW_MS) {
                 handler.removeCallbacks(this);
                 handler.postDelayed(this, PULSE_INTERVAL_MS);
@@ -187,7 +284,7 @@ public class SkipService extends AccessibilityService {
                 if (pkg == null || pkg.isEmpty() || isIgnoredPackage(pkg)) {
                     return;
                 }
-                startSession(pkg, SystemClock.uptimeMillis(), true);
+                startSession(pkg, SystemClock.uptimeMillis(), true, false);
                 if (DEBUG) {
                     Log.i(TAG, "heal session " + pkg);
                 }
@@ -196,21 +293,24 @@ public class SkipService extends AccessibilityService {
         }
     };
 
-    /** 诊断计数：帮助在真机上确认事件是否到达（上限 500ms 写一次）。 */
+    private final BroadcastReceiver screenOffReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            leftAppSinceEvent = true;
+            pulseActive = false;
+            handler.removeCallbacks(delayedScan);
+        }
+    };
+
+    /** 诊断计数：纯内存自增，500ms 内不拼接字符串、零磁盘写入。 */
     private long lastDebugAt;
 
-    private void debug(String what) {
-        try {
-            long now = SystemClock.uptimeMillis();
-            SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-            SharedPreferences.Editor editor = sp.edit();
-            editor.putInt("dbg_events", sp.getInt("dbg_events", 0) + 1);
-            if (now - lastDebugAt > 500) {
-                lastDebugAt = now;
-                editor.putString("dbg_last", what);
-            }
-            editor.apply();
-        } catch (Throwable ignored) {
+    private void debug(String pkg, int eventType) {
+        debugEventCount.incrementAndGet();
+        long now = SystemClock.uptimeMillis();
+        if (now - lastDebugAt > 500) {
+            lastDebugAt = now;
+            debugLastEvent = pkg + "/" + eventType;
         }
     }
 
@@ -220,6 +320,13 @@ public class SkipService extends AccessibilityService {
         powerManager = (PowerManager) getSystemService(POWER_SERVICE);
         updateScreenSize();
         refreshImePackages();
+        try {
+            int savedEvents = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("dbg_events", 0);
+            if (savedEvents > 0) {
+                debugEventCount.compareAndSet(0, savedEvents);
+            }
+        } catch (Throwable ignored) {
+        }
         try {
             Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
             ResolveInfo ri = getPackageManager().resolveActivity(home, 0);
@@ -237,10 +344,14 @@ public class SkipService extends AccessibilityService {
         SkipState.load(this);
         SkipRules.load(this);
         registerStateReceiver();
-        applyEnabled();
-        handler.postDelayed(healOnConnect, 350);
+        registerScreenOffReceiver();
         connected = true;
         instance = this;
+        connectedAt = SystemClock.elapsedRealtime();
+        probeBroken = false;
+        A11yKeeper.notifyServiceConnected();
+        applyEnabled();
+        handler.postDelayed(healOnConnect, 350);
         try {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .putLong("last_connect", System.currentTimeMillis()).apply();
@@ -248,9 +359,25 @@ public class SkipService extends AccessibilityService {
         }
         if (SkipState.isGuardEnabled(this)) {
             GuardService.start(this);
-            GuardService.refresh(this);
         }
         Log.i(TAG, "service connected, home=" + homePackage + " enabled=" + SkipState.isEnabled());
+    }
+
+    private void registerScreenOffReceiver() {
+        if (screenOffReceiverRegistered) {
+            return;
+        }
+        try {
+            IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(screenOffReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(screenOffReceiver, filter);
+            }
+            screenOffReceiverRegistered = true;
+        } catch (Throwable ignored) {
+            screenOffReceiverRegistered = false;
+        }
     }
 
     private void refreshImePackages() {
@@ -331,10 +458,14 @@ public class SkipService extends AccessibilityService {
         if (event == null || !SkipState.isEnabled()) {
             return;
         }
+        if (powerManager != null && !powerManager.isInteractive()) {
+            return;
+        }
+        int eventType = event.getEventType();
         CharSequence pkgCs = event.getPackageName();
         String pkg = pkgCs == null ? "" : pkgCs.toString();
         if (pkg.isEmpty()) {
-            if (event.getEventType() == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            if (eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
                 pkg = getActiveAppPackage();
             }
             if (pkg == null || pkg.isEmpty()) {
@@ -342,19 +473,46 @@ public class SkipService extends AccessibilityService {
             }
         }
         lastEventAt = SystemClock.elapsedRealtime();
-        debug(pkg + "/" + event.getEventType());
-        if (DEBUG && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        if (probeBroken) {
+            probeBroken = false;
+            if (SkipState.isGuardEnabled(this)) {
+                GuardService.refresh(this);
+            }
+        }
+        debug(pkg, eventType);
+        if (DEBUG && eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             Log.i(TAG, "state " + pkg + " cls=" + event.getClassName());
         }
         if (isIgnoredPackage(pkg)) {
-            if (pkg.equals(getPackageName())
-                    && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                endSession();
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    && (pkg.equals(getPackageName())
+                    || (homePackage != null && pkg.equals(homePackage))
+                    || "com.miui.home".equals(pkg))) {
+                leftAppSinceEvent = true;
+                if (pkg.equals(getPackageName())) {
+                    endSession();
+                }
             }
             return;
         }
 
         long now = SystemClock.uptimeMillis();
+        // 快路径：同一应用连续内容变化且未离开/未切页时，15 秒窗口外或冷却期内直接返回，跳过跨进程 getRawActiveWindowPackage()
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                && pkg.equals(foregroundPackage)
+                && !leftAppSinceEvent
+                && now - lastAppEventAt <= SESSION_GAP_MS) {
+            lastAppEventAt = now;
+            if (clickedThisSession
+                    || now - sessionStartedAt > SESSION_WINDOW_MS
+                    || scanCount >= MAX_SCANS
+                    || SkipRules.isExcluded(this, pkg, foregroundClass)
+                    || (lastScanAt != 0 && now - lastScanAt < MIN_SCAN_INTERVAL_MS)
+                    || (lastActionClickAt != 0 && now - lastActionClickAt < CLICK_COOLDOWN_MS)) {
+                return;
+            }
+        }
+
         String rawActivePkg = getRawActiveWindowPackage();
         if (getPackageName().equals(rawActivePkg)) {
             endSession();
@@ -364,28 +522,40 @@ public class SkipService extends AccessibilityService {
         // 防止旧应用退场时的尾随事件反抢新应用会话；若桌面退场动画尚未结束（activeAppPkg 为 null），不得屏蔽新应用事件
         String activeAppPkg = (rawActivePkg != null && !isIgnoredPackage(rawActivePkg)) ? rawActivePkg : null;
         if (activeAppPkg != null && !pkg.equals(activeAppPkg)
-                && event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                && eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             pkg = activeAppPkg;
         }
 
         boolean pkgChanged = !pkg.equals(foregroundPackage);
         if (pkgChanged && foregroundPackage != null && !clickedThisSession
                 && now - sessionStartedAt < PULSE_WINDOW_MS
-                && event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                && eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             if (foregroundPackage.equals(activeAppPkg)) {
                 return;
             }
         }
 
-        boolean newSession = pkgChanged || now - lastAppEventAt > SESSION_GAP_MS;
-        if (newSession) {
-            startSession(pkg, now, true);
+        String cls = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && event.getClassName() != null
+                ? event.getClassName().toString()
+                : null;
+        boolean activityChanged = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                && looksLikeActivity(cls)
+                && !cls.equals(foregroundClass);
+        boolean fullNewSession = pkgChanged || leftAppSinceEvent
+                || (activityChanged && now - lastAppEventAt > SESSION_GAP_MS);
+        if (fullNewSession) {
+            boolean keepFallbackClass = !pkgChanged && !leftAppSinceEvent;
+            startSession(pkg, now, true, keepFallbackClass, true);
+        } else if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                && now - lastAppEventAt > 30_000L) {
+            // 同页面长时间静默后出现纯内容事件（如延迟弹窗广告）：仅重开事件扫描窗口，不启动 8 秒高频脉冲
+            startSession(pkg, now, true, true, false);
         }
-        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            String cls = event.getClassName() == null ? null : event.getClassName().toString();
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             // 只记 Activity 类名：窗口事件里还会掺 View/FrameLayout 之类，会把真实页面覆盖掉
             if (looksLikeActivity(cls)) {
                 foregroundClass = cls;
+                inheritedClass = null;
             }
         }
         lastAppEventAt = now;
@@ -411,9 +581,6 @@ public class SkipService extends AccessibilityService {
         if (lastActionClickAt != 0 && now - lastActionClickAt < CLICK_COOLDOWN_MS) {
             return;
         }
-        if (powerManager != null && !powerManager.isInteractive()) {
-            return;
-        }
         scanInternal(now, event);
     }
 
@@ -426,10 +593,20 @@ public class SkipService extends AccessibilityService {
                 && !cls.startsWith("com.android.internal.");
     }
 
-    private void startSession(String pkg, long now, boolean resetClass) {
+    private void startSession(String pkg, long now, boolean resetClass, boolean keepFallbackClass) {
+        startSession(pkg, now, resetClass, keepFallbackClass, true);
+    }
+
+    private void startSession(String pkg, long now, boolean resetClass, boolean keepFallbackClass, boolean startPulse) {
+        String prevClass = foregroundClass;
         foregroundPackage = pkg;
+        leftAppSinceEvent = false;
+        pulseActive = startPulse;
         if (resetClass) {
             foregroundClass = null;
+            inheritedClass = keepFallbackClass ? prevClass : null;
+        } else {
+            inheritedClass = null;
         }
         sessionStartedAt = now;
         sessionIndex++;
@@ -441,16 +618,20 @@ public class SkipService extends AccessibilityService {
         snapshotNodeCount = 0;
         lastScanAt = 0;
         handler.removeCallbacks(delayedScan);
-        // 启动前 8 秒内执行脉冲延迟扫描，覆盖延迟渲染的开屏广告
-        handler.postDelayed(delayedScan, WAIT_ACTIVITY_CLASS_MS + 10);
+        if (startPulse) {
+            // 启动前 8 秒内执行脉冲延迟扫描，覆盖延迟渲染的开屏广告
+            handler.postDelayed(delayedScan, FIRST_DELAYED_SCAN_MS);
+        }
         if (DEBUG) {
-            Log.i(TAG, "session#" + sessionIndex + " " + pkg);
+            Log.i(TAG, "session#" + sessionIndex + " " + pkg + " pulse=" + startPulse);
         }
     }
 
     private void endSession() {
         foregroundPackage = null;
         foregroundClass = null;
+        inheritedClass = null;
+        pulseActive = false;
         clickedThisSession = true;
         handler.removeCallbacks(delayedScan);
     }
@@ -553,6 +734,13 @@ public class SkipService extends AccessibilityService {
         if (scanCount == 0 && foregroundClass == null && now < sessionStartedAt + WAIT_ACTIVITY_CLASS_MS) {
             return;
         }
+        if (foregroundClass == null && inheritedClass != null) {
+            foregroundClass = inheritedClass;
+            inheritedClass = null;
+            if (SkipRules.isExcluded(this, foregroundPackage, foregroundClass)) {
+                return;
+            }
+        }
         if (scanCount >= MAX_SCANS) {
             return;
         }
@@ -584,7 +772,7 @@ public class SkipService extends AccessibilityService {
             if (scanCount == 0) {
                 SkipState.lastScan = "旧窗口（等待 " + foregroundPackage + "）";
             }
-            if (now - sessionStartedAt < PULSE_WINDOW_MS) {
+            if (pulseActive && now - sessionStartedAt < PULSE_WINDOW_MS) {
                 handler.removeCallbacks(delayedScan);
                 handler.postDelayed(delayedScan, 160);
             }
@@ -852,10 +1040,13 @@ public class SkipService extends AccessibilityService {
     }
 
     /**
-     * 未命中时把当前窗口前 40 个节点的结构存进 SharedPreferences，主界面诊断区可查看。
+     * 未命中时把当前窗口前 40 个节点的结构缓存在内存，供主界面诊断区查看（零磁盘写入）。
      * 若同一会话后续扫描拿到了更完整的节点树（例如从 9 节点的启动底图进入 30 节点的广告页），自动更新快照。
      */
     private void saveSnapshot(List<AccessibilityNodeInfo> roots) {
+        if (snapshotNodeCount >= 35) {
+            return;
+        }
         try {
             StringBuilder sb = new StringBuilder();
             int n = 0;
@@ -890,8 +1081,7 @@ public class SkipService extends AccessibilityService {
                 return;
             }
             snapshotNodeCount = n;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putString("dbg_tree", sb.toString()).apply();
+            debugSnapshot = sb.toString();
         } catch (Throwable ignored) {
         }
     }
@@ -930,9 +1120,12 @@ public class SkipService extends AccessibilityService {
     @Override
     public boolean onUnbind(Intent intent) {
         connected = false;
+        connectedAt = 0;
+        probeBroken = false;
         if (instance == this) {
             instance = null;
         }
+        A11yKeeper.notifyStateChanged();
         try {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .putLong("last_unbind", System.currentTimeMillis()).apply();
@@ -941,6 +1134,9 @@ public class SkipService extends AccessibilityService {
         Log.i(TAG, "service unbound");
         if (SkipState.isGuardEnabled(this)) {
             GuardService.refresh(this);
+            if (A11yKeeper.canAutoHeal(this)) {
+                A11yKeeper.ensureReadyAsync(this, false, "a11y-unbind");
+            }
         }
         return super.onUnbind(intent);
     }
@@ -948,9 +1144,12 @@ public class SkipService extends AccessibilityService {
     @Override
     public void onDestroy() {
         connected = false;
+        connectedAt = 0;
+        probeBroken = false;
         if (instance == this) {
             instance = null;
         }
+        A11yKeeper.notifyStateChanged();
         handler.removeCallbacksAndMessages(null);
         if (receiverRegistered) {
             try {
@@ -958,6 +1157,13 @@ public class SkipService extends AccessibilityService {
             } catch (Throwable ignored) {
             }
             receiverRegistered = false;
+        }
+        if (screenOffReceiverRegistered) {
+            try {
+                unregisterReceiver(screenOffReceiver);
+            } catch (Throwable ignored) {
+            }
+            screenOffReceiverRegistered = false;
         }
         super.onDestroy();
     }

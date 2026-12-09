@@ -19,6 +19,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.transition.AutoTransition;
@@ -126,9 +127,40 @@ public class MainActivity extends Activity {
     private String lastListSignature = "";
     private Dialog activeDialog;
 
+    private final Runnable shizukuStateListener = new Runnable() {
+        @Override
+        public void run() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (!isFinishing() && !isDestroyed()) {
+                        refresh(true);
+                    }
+                }
+            });
+        }
+    };
+
     private final Runnable liveTick = new Runnable() {
         @Override
         public void run() {
+            long now = SystemClock.elapsedRealtime();
+            boolean pastGrace = SkipService.connectedAt == 0
+                    || now - SkipService.connectedAt >= 3_000L;
+            if (SkipService.isConnected() && pastGrace) {
+                boolean alive = SkipService.probeAlive();
+                if (alive && SkipService.isProbeBroken()) {
+                    SkipService.setProbeBroken(false);
+                    if (SkipState.isGuardEnabled(MainActivity.this)) {
+                        GuardService.refresh(MainActivity.this);
+                    }
+                } else if (!alive && !SkipService.isProbeBroken()) {
+                    SkipService.setProbeBroken(true);
+                    if (SkipState.isGuardEnabled(MainActivity.this)) {
+                        GuardService.refresh(MainActivity.this);
+                    }
+                }
+            }
             refresh(false);
             handler.postDelayed(this, LIVE_REFRESH_MS);
         }
@@ -172,6 +204,8 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         SkipState.load(this);
+        ShizukuShell.addStateListener(shizukuStateListener);
+        A11yKeeper.addStateListener(shizukuStateListener);
         refresh(true);
         handler.removeCallbacks(liveTick);
         handler.postDelayed(liveTick, LIVE_REFRESH_MS);
@@ -179,6 +213,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        ShizukuShell.removeStateListener(shizukuStateListener);
+        A11yKeeper.removeStateListener(shizukuStateListener);
         handler.removeCallbacks(liveTick);
         super.onPause();
     }
@@ -363,7 +399,12 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 UiKit.haptic(v);
-                openAccessibilitySettings();
+                if (A11yKeeper.canAutoHeal(MainActivity.this)) {
+                    boolean forceRebind = SkipService.isConnected() && !SkipService.isHealthy();
+                    triggerA11yHeal(forceRebind);
+                } else {
+                    openAccessibilitySettings();
+                }
             }
         });
 
@@ -491,6 +532,7 @@ public class MainActivity extends Activity {
     private void refresh(boolean forceRebuildLists) {
         boolean serviceEnabled = isServiceEnabled();
         boolean connected = SkipService.isConnected();
+        boolean healthy = SkipService.isHealthy();
         boolean skipEnabled = SkipState.isEnabled();
         boolean guardEnabled = SkipState.isGuardEnabled(this);
         boolean batteryOk = isIgnoringBatteryOptimizations();
@@ -500,19 +542,20 @@ public class MainActivity extends Activity {
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         int count = sp.getInt("skip_count", 0);
         String lastPkg = sp.getString("last_package", null);
-        int events = sp.getInt("dbg_events", 0);
+        int events = SkipService.getDebugEventCount(this);
 
-        updateHeroCard(serviceEnabled, connected, skipEnabled, count, lastPkg);
-        updateGuardAndEnvCard(serviceEnabled, connected, guardEnabled, batteryOk, notifOk,
+        updateHeroCard(serviceEnabled, connected, healthy, skipEnabled, count, lastPkg);
+        updateGuardAndEnvCard(serviceEnabled, connected, healthy, guardEnabled, batteryOk, notifOk,
                 autostartState, forceRebuildLists);
         updateActivityCard(forceRebuildLists);
 
-        String diagStatus = connected ? getString(R.string.pill_connected)
-                : (serviceEnabled ? getString(R.string.pill_waiting) : getString(R.string.pill_off));
+        String diagStatus = healthy ? getString(R.string.pill_connected)
+                : (connected ? getString(R.string.pill_broken)
+                : (serviceEnabled ? getString(R.string.pill_waiting) : getString(R.string.pill_off)));
         tvDiagBrief.setText(UiKit.formatCompactCount(events) + " 事件 · " + diagStatus);
     }
 
-    private void updateHeroCard(boolean serviceEnabled, boolean connected,
+    private void updateHeroCard(boolean serviceEnabled, boolean connected, boolean healthy,
                                 boolean skipEnabled, int count, String lastPkg) {
         int start;
         int end;
@@ -529,7 +572,8 @@ public class MainActivity extends Activity {
             heroSubtitle.setText(R.string.hero_sub_off);
             skipSwitch.setVisibility(View.GONE);
             btnHeroCta.setVisibility(View.VISIBLE);
-            btnHeroCta.setText(R.string.hero_cta_enable);
+            btnHeroCta.setText(A11yKeeper.canAutoHeal(this)
+                    ? R.string.hero_cta_auto_enable : R.string.hero_cta_enable);
         } else if (!connected) {
             start = UiKit.themeColor(this, R.attr.heroWarnStart, 0xFFD97706);
             end = UiKit.themeColor(this, R.attr.heroWarnEnd, 0xFFB45309);
@@ -540,7 +584,20 @@ public class MainActivity extends Activity {
             heroSubtitle.setText(R.string.hero_sub_waiting);
             skipSwitch.setVisibility(View.GONE);
             btnHeroCta.setVisibility(View.VISIBLE);
-            btnHeroCta.setText(R.string.hero_cta_check);
+            btnHeroCta.setText(A11yKeeper.canAutoHeal(this)
+                    ? R.string.hero_cta_auto_heal : R.string.hero_cta_check);
+        } else if (!healthy) {
+            start = UiKit.themeColor(this, R.attr.heroWarnStart, 0xFFD97706);
+            end = UiKit.themeColor(this, R.attr.heroWarnEnd, 0xFFB45309);
+            dotColor = 0xFFFEF08A;
+            ctaColor = 0xFFB45309;
+            heroBadgeText.setText(R.string.hero_badge_broken);
+            heroTitle.setText(R.string.hero_title_broken);
+            heroSubtitle.setText(R.string.hero_sub_broken);
+            skipSwitch.setVisibility(View.GONE);
+            btnHeroCta.setVisibility(View.VISIBLE);
+            btnHeroCta.setText(A11yKeeper.canAutoHeal(this)
+                    ? R.string.hero_cta_auto_heal : R.string.hero_cta_reopen);
         } else if (!skipEnabled) {
             start = UiKit.themeColor(this, R.attr.heroPausedStart, 0xFF475569);
             end = UiKit.themeColor(this, R.attr.heroPausedEnd, 0xFF334155);
@@ -585,7 +642,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void updateGuardAndEnvCard(boolean serviceEnabled, boolean connected,
+    private void updateGuardAndEnvCard(boolean serviceEnabled, boolean connected, boolean healthy,
                                        boolean guardEnabled, boolean batteryOk,
                                        boolean notifOk, int autostartState, boolean forceRebuild) {
         bindingSwitch = true;
@@ -608,7 +665,7 @@ public class MainActivity extends Activity {
             tvGuardSub.setTextColor(textSecondary);
         }
 
-        boolean a11yOk = serviceEnabled && connected;
+        boolean a11yOk = serviceEnabled && healthy;
         int issues = (!a11yOk ? 1 : 0) + (!batteryOk ? 1 : 0)
                 + (autostartState == 0 ? 1 : 0)
                 + (guardEnabled && !notifOk ? 1 : 0);
@@ -628,16 +685,18 @@ public class MainActivity extends Activity {
         ivEnvChevron.setRotation(expanded ? 180f : 0f);
         envDetails.setVisibility(expanded ? View.VISIBLE : View.GONE);
 
-        String sig = serviceEnabled + "|" + connected + "|" + guardEnabled + "|"
-                + batteryOk + "|" + notifOk + "|" + autostartState + "|" + expanded;
+        String sig = serviceEnabled + "|" + connected + "|" + healthy + "|" + guardEnabled + "|"
+                + batteryOk + "|" + notifOk + "|" + autostartState + "|" + expanded + "|"
+                + A11yKeeper.hasWriteSecureSettings(this) + "|"
+                + ShizukuShell.running() + "|" + ShizukuShell.granted();
         if (!expanded || (!forceRebuild && sig.equals(lastEnvSignature))) {
             return;
         }
         lastEnvSignature = sig;
-        rebuildEnvDetails(serviceEnabled, connected, guardEnabled, batteryOk, notifOk, autostartState);
+        rebuildEnvDetails(serviceEnabled, connected, healthy, guardEnabled, batteryOk, notifOk, autostartState);
     }
 
-    private void rebuildEnvDetails(boolean serviceEnabled, boolean connected,
+    private void rebuildEnvDetails(boolean serviceEnabled, boolean connected, boolean healthy,
                                    boolean guardEnabled, boolean batteryOk, boolean notifOk,
                                    int autostartState) {
         envDetails.removeAllViews();
@@ -654,10 +713,13 @@ public class MainActivity extends Activity {
         int textSecondary = UiKit.themeColor(this, R.attr.textSecondary, 0xFF475569);
 
         // 1. 无障碍服务
-        String a11yPill = connected ? getString(R.string.pill_connected)
-                : (serviceEnabled ? getString(R.string.pill_waiting) : getString(R.string.pill_off));
-        int a11yPillFg = connected ? okColor : (serviceEnabled ? warnColor : dangerColor);
-        int a11yPillBg = connected ? okSoft : (serviceEnabled ? warnSoft : dangerSoft);
+        String a11yPill = healthy ? getString(R.string.pill_connected)
+                : (connected ? getString(R.string.pill_broken)
+                : (serviceEnabled ? getString(R.string.pill_waiting) : getString(R.string.pill_off)));
+        int a11yPillFg = healthy ? okColor
+                : (connected ? dangerColor : (serviceEnabled ? warnColor : dangerColor));
+        int a11yPillBg = healthy ? okSoft
+                : (connected ? dangerSoft : (serviceEnabled ? warnSoft : dangerSoft));
         envDetails.addView(buildEnvRow(
                 R.drawable.ic_accessibility, accent, accentSoft,
                 getString(R.string.item_a11y_title),
@@ -666,7 +728,54 @@ public class MainActivity extends Activity {
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        openAccessibilitySettings();
+                        if (!SkipService.isHealthy() && A11yKeeper.canAutoHeal(MainActivity.this)) {
+                            triggerA11yHeal(SkipService.isConnected());
+                        } else {
+                            openAccessibilitySettings();
+                        }
+                    }
+                }));
+
+        // 1.5 Shizuku 自动授权与永久自愈
+        boolean hasWriteSecure = A11yKeeper.hasWriteSecureSettings(this);
+        boolean szRunning = ShizukuShell.running();
+        boolean szGranted = ShizukuShell.granted();
+        int szIconTint;
+        int szIconBg;
+        String szSub;
+        String szPill;
+        int szPillFg;
+        int szPillBg;
+        if (hasWriteSecure) {
+            szIconTint = okColor;
+            szIconBg = okSoft;
+            szSub = getString(R.string.item_shizuku_sub_ready);
+            szPill = getString(R.string.pill_perm_ready);
+            szPillFg = okColor;
+            szPillBg = okSoft;
+        } else if (szRunning) {
+            szIconTint = szGranted ? accent : warnColor;
+            szIconBg = szGranted ? accentSoft : warnSoft;
+            szSub = getString(R.string.item_shizuku_sub_grant);
+            szPill = getString(R.string.pill_shizuku_grant);
+            szPillFg = szGranted ? accent : warnColor;
+            szPillBg = szGranted ? accentSoft : warnSoft;
+        } else {
+            szIconTint = textSecondary;
+            szIconBg = subtleBg;
+            szSub = getString(R.string.item_shizuku_sub_off);
+            szPill = getString(R.string.pill_shizuku_off);
+            szPillFg = textSecondary;
+            szPillBg = subtleBg;
+        }
+        envDetails.addView(buildEnvRow(
+                R.drawable.ic_lock, szIconTint, szIconBg,
+                getString(R.string.item_shizuku_title),
+                szSub, szPill, szPillFg, szPillBg,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        triggerShizukuGrant();
                     }
                 }));
 
@@ -1542,13 +1651,14 @@ public class MainActivity extends Activity {
         int ripple = UiKit.subtleRipple(this);
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        int events = sp.getInt("dbg_events", 0);
-        String lastEvent = sp.getString("dbg_last", "-");
+        int events = SkipService.getDebugEventCount(this);
+        String lastEvent = SkipService.getDebugLastEvent(this);
         long lastConnect = sp.getLong("last_connect", 0);
         long lastUnbind = sp.getLong("last_unbind", 0);
         String homePkg = sp.getString("home_pkg", "-");
-        final String tree = sp.getString("dbg_tree", "");
+        final String tree = SkipService.getDebugSnapshot(this);
         boolean connected = SkipService.isConnected();
+        boolean healthy = SkipService.isHealthy();
         boolean pmOk = isPowerManagerIgnoringBattery();
         boolean milletOk = !isXiaomiDevice() || isMilletNoRestrictApp();
         boolean batteryOk = pmOk && milletOk;
@@ -1573,13 +1683,26 @@ public class MainActivity extends Activity {
         kvCard.setPadding(UiKit.dp(this, 14), UiKit.dp(this, 6),
                 UiKit.dp(this, 14), UiKit.dp(this, 6));
 
-        addDiagRow(kvCard, "服务连接", connected ? "已连接" : "未连接",
-                connected ? okColor : dangerColor, textSecondary, false, divider);
+        String connDesc = healthy ? "已连接"
+                : (connected ? "已绑定但无响应（请重开无障碍）" : "未连接");
+        addDiagRow(kvCard, "服务连接", connDesc,
+                healthy ? okColor : dangerColor, textSecondary, false, divider);
+        boolean hasPerm = A11yKeeper.hasWriteSecureSettings(this);
+        boolean szOk = ShizukuShell.granted();
+        String healCap = hasPerm
+                ? (szOk ? "永久就绪 (WRITE_SECURE + Shizuku)" : "永久就绪 (WRITE_SECURE)")
+                : (szOk ? "Shizuku 已授权" : (ShizukuShell.running() ? "Shizuku 待授权" : "未启用"));
+        addDiagRow(kvCard, "自愈能力", healCap,
+                (hasPerm || szOk) ? okColor : textSecondary, textSecondary, true, divider);
         String batteryDesc = batteryOk ? "已无限制"
                 : (pmOk ? "受 HyperOS 冻结限制" : "受系统限制");
         addDiagRow(kvCard, "省电策略", batteryDesc,
                 batteryOk ? okColor : dangerColor, textSecondary, true, divider);
         addDiagRow(kvCard, "累计事件", events + " 次", textPrimary, textSecondary, true, divider);
+        String heartbeat = SkipService.lastEventAt > 0
+                ? ((SystemClock.elapsedRealtime() - SkipService.lastEventAt) / 1000) + " 秒前"
+                : "本进程未收到事件";
+        addDiagRow(kvCard, "最近心跳", heartbeat, textPrimary, textSecondary, true, divider);
         addDiagRow(kvCard, "最近事件", lastEvent, textPrimary, textSecondary, true, divider);
         addDiagRow(kvCard, "最近扫描", SkipState.lastScan, textPrimary, textSecondary, true, divider);
         addDiagRow(kvCard, "最近连接", lastConnect > 0 ? formatTime(lastConnect) : "-",
@@ -1963,6 +2086,62 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    private void triggerShizukuGrant() {
+        if (A11yKeeper.hasWriteSecureSettings(this)) {
+            triggerA11yHeal(!SkipService.isHealthy() && SkipService.isConnected());
+            return;
+        }
+        if (!ShizukuShell.running()) {
+            Toast.makeText(this, "请先在手机打开 Shizuku 并启动服务", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!ShizukuShell.granted()) {
+            ShizukuShell.requestPermission();
+            Toast.makeText(this, "请在弹窗点击「始终允许」，授权后将自动开启无障碍与保活权限", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, "正在通过 Shizuku 授予永久权限并开启无障碍...", Toast.LENGTH_SHORT).show();
+        ShizukuShell.EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                final String summary = ShizukuShell.grantPermanentPermissions(MainActivity.this);
+                final A11yKeeper.HealResult hr = A11yKeeper.ensureReady(
+                        MainActivity.this, 4500L, true, false, "manual-shizuku");
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isFinishing() && !isDestroyed()) {
+                            refresh(true);
+                            Toast.makeText(MainActivity.this, hr.message + "\n" + summary, Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void triggerA11yHeal(final boolean forceRebind) {
+        Toast.makeText(this, "正在检查并自动恢复无障碍服务...", Toast.LENGTH_SHORT).show();
+        A11yKeeper.ensureReadyAsync(this, true, forceRebind, "manual-heal",
+                new A11yKeeper.ResultCallback() {
+                    @Override
+                    public void onResult(final A11yKeeper.HealResult hr) {
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    refresh(true);
+                                    Toast.makeText(MainActivity.this, hr.message, Toast.LENGTH_LONG).show();
+                                    if (!hr.ok) {
+                                        openAccessibilitySettings();
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
     }
 
     private void openAccessibilitySettings() {

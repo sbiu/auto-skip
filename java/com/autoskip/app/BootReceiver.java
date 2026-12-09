@@ -4,7 +4,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 
-/** 开机后把常驻守护拉起来（系统随后会自动重新绑定无障碍服务）。 */
+/** 开机/覆盖安装后把常驻守护拉起来，并错峰触发无障碍自愈。 */
 public class BootReceiver extends BroadcastReceiver {
 
     @Override
@@ -14,10 +14,13 @@ public class BootReceiver extends BroadcastReceiver {
         }
         String action = intent.getAction();
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
-                || "android.intent.action.QUICKBOOT_POWERON".equals(action)) {
+                || "android.intent.action.QUICKBOOT_POWERON".equals(action)
+                || "com.htc.intent.action.QUICKBOOT_POWERON".equals(action)
+                || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             if (SkipState.isGuardEnabled(context)) {
                 GuardService.start(context);
             }
+            A11yKeeper.ensureReadyAsyncDelayed(context, 4500L, true, "boot:" + action);
         }
     }
 }

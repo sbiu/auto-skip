@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 AJ="${AJ:-/usr/lib/android-sdk/platforms/android-33/android.jar}"
 D8="${D8:-$ROOT/build/bt/android-15/lib/d8.jar}"
-OUT="$ROOT/dist/zhangtiaotiao-1.9.apk"
+OUT="$ROOT/dist/zhangtiaotiao-2.0.apk"
 
 cd "$ROOT"
 rm -rf build/gen build/out build/dex build/app-unsigned.apk build/app-aligned.apk
@@ -18,12 +18,20 @@ aapt package -f -m -J build/gen -M AndroidManifest.xml -S res -I "$AJ"
 aapt package -f -M AndroidManifest.xml -S res -I "$AJ" -F build/app-unsigned.apk
 
 echo "== 2. javac =="
-javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJ" -nowarn \
-  -d build/out java/com/autoskip/app/*.java build/gen/com/autoskip/app/R.java
+LIBS_CP="$(find "$ROOT/libs" -name '*.jar' 2>/dev/null | paste -sd: -)"
+if [ -n "$LIBS_CP" ]; then
+  javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJ" -classpath "$LIBS_CP" -nowarn \
+    -d build/out java/com/autoskip/app/*.java java/rikka/shizuku/*.java build/gen/com/autoskip/app/R.java
+else
+  javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJ" -nowarn \
+    -d build/out java/com/autoskip/app/*.java java/rikka/shizuku/*.java build/gen/com/autoskip/app/R.java
+fi
 
 echo "== 3. d8 =="
+CLASSES="$(find build/out -name '*.class')"
+JARS="$(find "$ROOT/libs" -name '*.jar' 2>/dev/null || true)"
 java -cp "$D8" com.android.tools.r8.D8 --release --lib "$AJ" --min-api 24 \
-  --output build/dex build/out/com/autoskip/app/*.class
+  --output build/dex $CLASSES $JARS
 
 echo "== 4. 打包 =="
 (cd build/dex && aapt add ../app-unsigned.apk classes.dex >/dev/null)

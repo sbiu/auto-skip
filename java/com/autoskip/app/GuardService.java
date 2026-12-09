@@ -1,5 +1,6 @@
 package com.autoskip.app;
 
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -18,7 +19,6 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
-import android.os.Process;
 import android.os.SystemClock;
 import android.view.View;
 import android.provider.Settings;
@@ -29,7 +29,7 @@ import android.util.Log;
  * 常驻守护（学李跳跳）：
  *  - 前台服务 + ongoing 常驻通知，进程不会退到 MIUI 的 idle 名单；
  *  - 每 60 秒检查通知是否还在，被 ROM 清掉就重新贴（用户手动滑不掉）；
- *  - 每 30 秒看门狗：无障碍服务被系统关掉 → 通知提示；仍开启但连接丢失超过 60 秒 → 杀进程让系统重绑；
+ *  - 每 30 秒看门狗：无障碍服务被系统关掉或连接无响应 → 刷新订阅并通知提示（不强杀进程以免触发 Crashed services）；
  *  - START_STICKY，被杀后由系统重建。
  */
 public class GuardService extends Service {
@@ -50,19 +50,23 @@ public class GuardService extends Service {
     private static final long HINT_MS = 12_000L;
 
     private static final boolean DEBUG = false;
-    private static final long CHECK_INTERVAL_MS = 30_000L;
-    private static final long NOTIFY_RECHECK_MS = 60_000L;
+    private static final long CHECK_INTERVAL_MS = 180_000L;
+    private static final long STARTUP_PROBE_GRACE_MS = 15_000L;
+    private static final long NOTIFY_RECHECK_MS = 300_000L;
+    private static final long DISCONNECTED_HEAL_MS = 10_000L;
     private static final long DISCONNECTED_ALARM_MS = 60_000L;
-    private static final long REBOOT_COOLDOWN_MS = 10 * 60_000L;
+    private static final long SCREEN_RECEIVER_DEBOUNCE_MS = 5_000L;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private NotificationManager nm;
+    private KeyguardManager keyguardManager;
     private long disconnectedSince;
     private int probeFailures;
+    private long lastScreenCheckElapsed;
     private PowerManager powerManager;
-    private long lastRebootAt;
     private boolean screenReceiverRegistered;
     private boolean problemShown;
+    private int problemMode;
 
     private final Runnable tick = new Runnable() {
         @Override
@@ -75,6 +79,11 @@ public class GuardService extends Service {
     private final BroadcastReceiver screenOnReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastScreenCheckElapsed < SCREEN_RECEIVER_DEBOUNCE_MS) {
+                return;
+            }
+            lastScreenCheckElapsed = now;
             // 亮屏时立刻检查一次：很多“过一阵就不跳”是息屏/待机后被系统解绑
             handler.postDelayed(new Runnable() {
                 @Override
@@ -90,13 +99,16 @@ public class GuardService extends Service {
         super.onCreate();
         nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         powerManager = (PowerManager) getSystemService(POWER_SERVICE);
+        keyguardManager = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
         createChannels();
-        lastRebootAt = getSharedPreferences("auto_skip", MODE_PRIVATE)
-                .getLong("guard_last_reboot", 0);
         try {
             IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_ON);
             filter.addAction(Intent.ACTION_USER_PRESENT);
-            registerReceiver(screenOnReceiver, filter);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(screenOnReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(screenOnReceiver, filter);
+            }
             screenReceiverRegistered = true;
         } catch (Throwable ignored) {
         }
@@ -128,7 +140,7 @@ public class GuardService extends Service {
         }
         startForeground(NOTIFY_ID, buildNotification());
         handler.removeCallbacks(tick);
-        handler.post(tick);
+        handler.postDelayed(tick, STARTUP_PROBE_GRACE_MS);
         return START_STICKY;
     }
 
@@ -165,62 +177,115 @@ public class GuardService extends Service {
         boolean a11yEnabled = isA11yEnabledInSettings();
         if (!a11yEnabled) {
             disconnectedSince = 0;
-            showProblemNotification();
+            probeFailures = 0;
+            if (SkipService.isProbeBroken()) {
+                SkipService.setProbeBroken(false);
+                startForeground(NOTIFY_ID, buildNotification());
+            }
+            if (A11yKeeper.canAutoHeal(this)) {
+                A11yKeeper.ensureReadyAsync(this, false, false, "guard-disabled",
+                        new A11yKeeper.ResultCallback() {
+                            @Override
+                            public void onResult(final A11yKeeper.HealResult result) {
+                                handler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (result.ok) {
+                                            clearProblemNotification();
+                                            startForeground(NOTIFY_ID, buildNotification());
+                                        } else if (!"throttled".equals(result.channel)) {
+                                            showProblemNotification(1);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+            } else {
+                showProblemNotification(1);
+            }
             return;
         }
-        clearProblemNotification();
         boolean interactive = powerManager == null || powerManager.isInteractive();
+        boolean locked = keyguardManager != null && keyguardManager.isKeyguardLocked();
         if (DEBUG) {
             long ago = SkipService.lastEventAt == 0 ? -1
                     : (SystemClock.elapsedRealtime() - SkipService.lastEventAt) / 1000;
             Log.i(TAG, "tick a11y=" + a11yEnabled + " connected=" + SkipService.isConnected()
                     + " probeOk=" + SkipService.probeAlive() + " failures=" + probeFailures
-                    + " lastEventSecAgo=" + ago + " screenOn=" + interactive);
+                    + " lastEventSecAgo=" + ago + " screenOn=" + interactive + " locked=" + locked);
         }
+        long now = SystemClock.elapsedRealtime();
         if (SkipService.isConnected()) {
             disconnectedSince = 0;
-            // 假死检测：系统显示已绑定、但 a11y 客户端拿不到任何窗口根节点
-            if (interactive) {
+            boolean pastGrace = SkipService.connectedAt == 0
+                    || now - SkipService.connectedAt >= STARTUP_PROBE_GRACE_MS;
+            // 仅在解锁且已过连接稳定期时探活，避免锁屏/启动瞬间误判；优先用 A11yKeeper 重绑，不杀进程
+            if (interactive && !locked && pastGrace) {
                 if (SkipService.probeAlive()) {
                     probeFailures = 0;
+                    if (SkipService.isProbeBroken()) {
+                        SkipService.setProbeBroken(false);
+                        startForeground(NOTIFY_ID, buildNotification());
+                    }
+                    clearProblemNotification();
                 } else {
                     probeFailures++;
                     Log.i(TAG, "probe failed " + probeFailures + " times");
-                    if (probeFailures >= 3) {
-                        restartProcessToRebind(SystemClock.elapsedRealtime());
+                    if (probeFailures == 2) {
+                        SkipService.reapplyServiceInfo();
+                    } else if (probeFailures >= 3) {
+                        if (!SkipService.isProbeBroken()) {
+                            SkipService.setProbeBroken(true);
+                            startForeground(NOTIFY_ID, buildNotification());
+                        }
+                        if (A11yKeeper.canAutoHeal(this)) {
+                            A11yKeeper.ensureReadyAsync(this, false, true, "guard-probe-broken",
+                                    new A11yKeeper.ResultCallback() {
+                                        @Override
+                                        public void onResult(final A11yKeeper.HealResult result) {
+                                            handler.post(new Runnable() {
+                                                @Override
+                                                public void run() {
+                                                    if (result.ok) {
+                                                        probeFailures = 0;
+                                                        SkipService.setProbeBroken(false);
+                                                        clearProblemNotification();
+                                                        startForeground(NOTIFY_ID, buildNotification());
+                                                    } else if (!"throttled".equals(result.channel)) {
+                                                        showProblemNotification(2);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                        } else {
+                            showProblemNotification(2);
+                        }
                     }
                 }
+            } else if (!SkipService.isProbeBroken()) {
+                clearProblemNotification();
             }
         } else {
-            long now = SystemClock.elapsedRealtime();
+            probeFailures = 0;
+            if (SkipService.isProbeBroken()) {
+                SkipService.setProbeBroken(false);
+                startForeground(NOTIFY_ID, buildNotification());
+            }
             if (disconnectedSince == 0) {
                 disconnectedSince = now;
-            } else if (now - disconnectedSince > DISCONNECTED_ALARM_MS) {
-                restartProcessToRebind(now);
+                clearProblemNotification();
+            } else {
+                long downMs = now - disconnectedSince;
+                if (downMs >= DISCONNECTED_HEAL_MS && A11yKeeper.canAutoHeal(this)) {
+                    A11yKeeper.ensureReadyAsync(this, false, false, "guard-unbound", null);
+                }
+                if (downMs > DISCONNECTED_ALARM_MS) {
+                    showProblemNotification(2);
+                }
             }
         }
         ensureForegroundNotification();
-    }
-
-    /** 无障碍在系统设置里仍开启、但服务连接丢了：杀掉自己让系统重新 bind。 */
-    private void restartProcessToRebind(long now) {
-        if (lastRebootAt > now) {
-            lastRebootAt = 0;
-        }
-        if (lastRebootAt > 0 && now - lastRebootAt < REBOOT_COOLDOWN_MS) {
-            return;
-        }
-        lastRebootAt = now;
-        probeFailures = 0;
-        try {
-            getSharedPreferences("auto_skip", MODE_PRIVATE).edit()
-                    .putLong("guard_last_reboot", now)
-                    .putLong("guard_last_reboot_wall", System.currentTimeMillis())
-                    .commit();
-        } catch (Throwable ignored) {
-        }
-        Log.i(TAG, "a11y connected=false for 60s, restarting process to force rebind");
-        Process.killProcess(Process.myPid());
     }
 
     private boolean isA11yEnabledInSettings() {
@@ -266,21 +331,26 @@ public class GuardService extends Service {
 
     private long lastNotifyCheck;
 
-    private void showProblemNotification() {
-        if (problemShown) {
+    private void showProblemNotification(int mode) {
+        if (problemShown && problemMode == mode) {
             return;
         }
         problemShown = true;
+        problemMode = mode;
         try {
             Intent open = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
             open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             PendingIntent pi = PendingIntent.getActivity(this, 0, open,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            String title = mode == 1 ? "无障碍服务被系统关闭" : "无障碍服务未响应";
+            String text = mode == 1
+                    ? "点这里重新开启，张跳跳 才能继续跳过广告"
+                    : "点这里关闭后再重开「张跳跳」无障碍开关即可恢复";
             Notification n = new Notification.Builder(this, CHANNEL_PROBLEM)
                     .setSmallIcon(R.mipmap.ic_launcher_monochrome)
                     .setLargeIcon(largeIcon())
-                    .setContentTitle("无障碍服务被系统关闭")
-                    .setContentText("点这里重新开启，张跳跳 才能继续跳过广告")
+                    .setContentTitle(title)
+                    .setContentText(text)
                     .setContentIntent(pi)
                     .setAutoCancel(true)
                     .setOnlyAlertOnce(true)
@@ -295,6 +365,7 @@ public class GuardService extends Service {
             return;
         }
         problemShown = false;
+        problemMode = 0;
         try {
             nm.cancel(PROBLEM_NOTIFY_ID);
         } catch (Throwable ignored) {
@@ -385,6 +456,7 @@ public class GuardService extends Service {
         } catch (Throwable ignored) {
         }
         boolean connected = SkipService.isConnected();
+        boolean broken = SkipService.isProbeBroken();
         boolean enabled = SkipState.isEnabled();
         boolean showBlock = SkipService.lastSkipPkg != null
                 && SystemClock.elapsedRealtime() - SkipService.lastSkipAt < HINT_MS;
@@ -394,8 +466,13 @@ public class GuardService extends Service {
         String text;
         if (enabled) {
             title = getString(R.string.notif_title_run, count);
-            text = connected ? getString(R.string.notif_sub_connected)
-                    : getString(R.string.notif_sub_waiting);
+            if (!connected) {
+                text = getString(R.string.notif_sub_waiting);
+            } else if (broken) {
+                text = getString(R.string.notif_sub_broken);
+            } else {
+                text = getString(R.string.notif_sub_connected);
+            }
         } else {
             title = getString(R.string.notif_title_paused);
             text = connected ? getString(R.string.notif_sub_paused_fmt, count)

@@ -11,6 +11,7 @@
     <string name="notif_title_paused">已暂停跳过</string>
     <string name="notif_sub_connected">守护中</string>
     <string name="notif_sub_waiting">等待无障碍连接</string>
+    <string name="notif_sub_broken">无障碍无响应 · 点击检查</string>
     <string name="notif_sub_paused_fmt">已跳过 %1$d 次</string>
     <string name="notif_sub_just_skipped">刚跳过 %1$s</string>
     <string name="notif_toggle_desc">开关跳过</string>
@@ -44,12 +45,19 @@
     <string name="hero_title_waiting">等待无障碍服务绑定</string>
     <string name="hero_sub_waiting">系统开关已打开，请稍候或点右侧检查</string>
 
+    <string name="hero_badge_broken">连接异常</string>
+    <string name="hero_title_broken">无障碍服务未响应</string>
+    <string name="hero_sub_broken">开关已开但无事件响应，请前往关闭再重开</string>
+
     <string name="hero_badge_off">未开启</string>
     <string name="hero_title_off">请先开启无障碍服务</string>
     <string name="hero_sub_off">授权后自动识别并跳过开屏广告</string>
 
     <string name="hero_cta_enable">去开启</string>
     <string name="hero_cta_check">去检查</string>
+    <string name="hero_cta_reopen">去重开</string>
+    <string name="hero_cta_auto_enable">一键开启</string>
+    <string name="hero_cta_auto_heal">一键恢复</string>
 
     <string name="metric_skips">累计跳过</string>
     <string name="metric_saved">预计省时</string>
@@ -76,15 +84,23 @@
     <string name="item_autostart_sub_generic">允许开机与后台恢复守护服务</string>
     <string name="item_notif_title">通知显示设置</string>
     <string name="item_notif_sub">通知被折进「更多通知」时可提升重要性</string>
+    <string name="item_shizuku_title">Shizuku 自动授权与永久自愈</string>
+    <string name="item_shizuku_sub_ready">已获永久无障碍读写权限，重启/掉线自动恢复</string>
+    <string name="item_shizuku_sub_grant">Shizuku 已运行，点击一键自动配置无障碍与保活</string>
+    <string name="item_shizuku_sub_off">可选 · 开启 Shizuku 后可自动开启并修复无障碍</string>
 
     <string name="pill_connected">已连接</string>
     <string name="pill_waiting">等待连接</string>
+    <string name="pill_broken">无响应</string>
     <string name="pill_off">未开启</string>
     <string name="pill_ok">已无限制</string>
     <string name="pill_todo">待设置</string>
     <string name="pill_check">去查看</string>
     <string name="pill_allowed">已开启</string>
     <string name="pill_denied">未授权</string>
+    <string name="pill_perm_ready">永久就绪</string>
+    <string name="pill_shizuku_grant">一键授权</string>
+    <string name="pill_shizuku_off">未运行</string>
 
     <!-- 分段列表：最近跳过 / 不跳过名单 -->
     <string name="tab_recent">最近跳过</string>
@@ -133,5 +149,5 @@
     <string name="clear_recent_title">清空最近跳过记录？</string>
     <string name="clear_recent_msg">仅清空下方记录列表，不会影响累计跳过统计与不跳过名单。</string>
 
-    <string name="footer">张跳跳 v1.9 · 无网络权限 · 纯本地运行</string>
+    <string name="footer">张跳跳 v2.0 · 无网络权限 · 纯本地运行</string>
 </resources>
