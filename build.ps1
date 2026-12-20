@@ -17,7 +17,7 @@ $build  = Join-Path $root 'build'
 $dist   = Join-Path $root 'dist'
 $ksDir  = Join-Path $root 'keystore'
 $ks     = Join-Path $ksDir 'autoskip.jks'
-$outApk = Join-Path $dist 'zhangtiaotiao-2.0.apk'
+$outApk = Join-Path $dist 'zhangtiaotiao-2.1.apk'
 
 Write-Host '== 0. clean =='
 Remove-Item -Recurse -Force $build -ErrorAction SilentlyContinue

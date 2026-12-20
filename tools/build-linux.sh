@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 AJ="${AJ:-/usr/lib/android-sdk/platforms/android-33/android.jar}"
 D8="${D8:-$ROOT/build/bt/android-15/lib/d8.jar}"
-OUT="$ROOT/dist/zhangtiaotiao-2.0.apk"
+OUT="$ROOT/dist/zhangtiaotiao-2.1.apk"
 
 cd "$ROOT"
 rm -rf build/gen build/out build/dex build/app-unsigned.apk build/app-aligned.apk

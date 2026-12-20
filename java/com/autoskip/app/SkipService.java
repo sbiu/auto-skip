@@ -28,6 +28,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -52,8 +53,8 @@ public class SkipService extends AccessibilityService {
 
     /** 进入前台后最多工作 15 秒。 */
     private static final long SESSION_WINDOW_MS = 15_000L;
-    /** 启动期脉冲补扫窗口：覆盖冷启动及桌面退场动画后 1~8 秒才渲染出开屏广告的应用（知乎/微博/B站/虎扑等）。 */
-    private static final long PULSE_WINDOW_MS = 8_000L;
+    /** 启动期脉冲补扫窗口：覆盖冷启动及桌面退场动画后 1~10 秒才渲染出开屏广告或悬浮窗的应用（知乎/微博/B站/脉脉等）。 */
+    private static final long PULSE_WINDOW_MS = 10_000L;
     private static final long PULSE_INTERVAL_MS = 280L;
     /** 距上一条“应用事件”超过这个时间，视为一次新的前台会话（切出过/回后台/热启动）。 */
     private static final long SESSION_GAP_MS = 1_200L;
@@ -64,10 +65,12 @@ public class SkipService extends AccessibilityService {
     private static final long FIRST_DELAYED_SCAN_MS = 240L;
     private static final int MAX_SCANS = 100;
     private static final int MAX_GESTURE_ATTEMPTS = 4;
+    private static final int MAX_POPUP_GESTURE_ATTEMPTS = 2;
     private static final long GESTURE_RETRY_MS = 360L;
     /** ACTION_CLICK 后的回查间隔：若广告仍在屏则自动降级为手势坐标点击。 */
     private static final long ACTION_VERIFY_MS = 240L;
     private static final long CLICK_COOLDOWN_MS = 260L;
+    private static final String PKG_MAIMAI = "com.taou.maimai";
     private static final boolean DEBUG = false;
 
     /** 最近一次成功跳过的信息（GuardService 的「误跳？屏蔽」用）。 */
@@ -213,8 +216,13 @@ public class SkipService extends AccessibilityService {
     private int sessionIndex;
     private int actionAttempts;
     private int gestureAttempts;
+    private int popupActionAttempts;
+    private int popupGestureAttempts;
+    private boolean pendingTargetIsPopup;
     private boolean recorded;
-    private boolean clickedThisSession;
+    private boolean splashSkippedThisSession;
+    private boolean popupClosedThisSession;
+    private AccessibilityNodeInfo lastEventSourceRoot;
     private int snapshotNodeCount;
     private boolean receiverRegistered;
     private boolean screenOffReceiverRegistered;
@@ -232,7 +240,9 @@ public class SkipService extends AccessibilityService {
             long now = SystemClock.uptimeMillis();
             String rawActivePkg = getRawActiveWindowPackage();
             if (getPackageName().equals(rawActivePkg)) {
-                if ((actionAttempts > 0 || gestureAttempts > 0) && foregroundPackage != null) {
+                if ((actionAttempts > 0 || gestureAttempts > 0
+                        || popupActionAttempts > 0 || popupGestureAttempts > 0)
+                        && foregroundPackage != null) {
                     recordOnce(foregroundPackage);
                 }
                 endSession();
@@ -245,7 +255,7 @@ public class SkipService extends AccessibilityService {
                 startSession(activeAppPkg, now, true, false);
             }
             scanInternal(now, null);
-            if (foregroundPackage != null && !clickedThisSession && pulseActive
+            if (foregroundPackage != null && !isSessionCompleted() && pulseActive
                     && now - sessionStartedAt < PULSE_WINDOW_MS) {
                 handler.removeCallbacks(this);
                 handler.postDelayed(this, PULSE_INTERVAL_MS);
@@ -483,11 +493,16 @@ public class SkipService extends AccessibilityService {
         if (DEBUG && eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             Log.i(TAG, "state " + pkg + " cls=" + event.getClassName());
         }
+        long now = SystemClock.uptimeMillis();
         if (isIgnoredPackage(pkg)) {
-            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                    && (pkg.equals(getPackageName())
+            boolean isSelfOrHome = pkg.equals(getPackageName())
                     || (homePackage != null && pkg.equals(homePackage))
-                    || "com.miui.home".equals(pkg))) {
+                    || "com.miui.home".equals(pkg);
+            boolean relevantHomeEvent = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    || ((eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                    || eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+                    && now - sessionStartedAt > 1_000L);
+            if (isSelfOrHome && relevantHomeEvent) {
                 leftAppSinceEvent = true;
                 if (pkg.equals(getPackageName())) {
                     endSession();
@@ -496,14 +511,13 @@ public class SkipService extends AccessibilityService {
             return;
         }
 
-        long now = SystemClock.uptimeMillis();
         // 快路径：同一应用连续内容变化且未离开/未切页时，15 秒窗口外或冷却期内直接返回，跳过跨进程 getRawActiveWindowPackage()
         if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
                 && pkg.equals(foregroundPackage)
                 && !leftAppSinceEvent
                 && now - lastAppEventAt <= SESSION_GAP_MS) {
             lastAppEventAt = now;
-            if (clickedThisSession
+            if (isSessionCompleted()
                     || now - sessionStartedAt > SESSION_WINDOW_MS
                     || scanCount >= MAX_SCANS
                     || SkipRules.isExcluded(this, pkg, foregroundClass)
@@ -518,6 +532,10 @@ public class SkipService extends AccessibilityService {
             endSession();
             return;
         }
+        if (((homePackage != null && homePackage.equals(rawActivePkg)) || "com.miui.home".equals(rawActivePkg))
+                && now - sessionStartedAt > 1_000L) {
+            leftAppSinceEvent = true;
+        }
         // 核对当前屏幕真实非忽略活动应用：仅当屏幕已明确属于另一个真实应用且当前为非窗口切换事件时，
         // 防止旧应用退场时的尾随事件反抢新应用会话；若桌面退场动画尚未结束（activeAppPkg 为 null），不得屏蔽新应用事件
         String activeAppPkg = (rawActivePkg != null && !isIgnoredPackage(rawActivePkg)) ? rawActivePkg : null;
@@ -527,7 +545,7 @@ public class SkipService extends AccessibilityService {
         }
 
         boolean pkgChanged = !pkg.equals(foregroundPackage);
-        if (pkgChanged && foregroundPackage != null && !clickedThisSession
+        if (pkgChanged && foregroundPackage != null && !isSessionCompleted()
                 && now - sessionStartedAt < PULSE_WINDOW_MS
                 && eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             if (foregroundPackage.equals(activeAppPkg)) {
@@ -541,14 +559,20 @@ public class SkipService extends AccessibilityService {
         boolean activityChanged = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 && looksLikeActivity(cls)
                 && !cls.equals(foregroundClass);
+        boolean splashActivity = isSplashLikeActivity(cls) && !SkipRules.isExcluded(this, pkg, cls);
+        boolean resumedSameActivity = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                && looksLikeActivity(cls)
+                && cls.equals(foregroundClass)
+                && now - lastAppEventAt > SESSION_GAP_MS;
         boolean fullNewSession = pkgChanged || leftAppSinceEvent
-                || (activityChanged && now - lastAppEventAt > SESSION_GAP_MS);
+                || (activityChanged && (splashActivity || now - lastAppEventAt > SESSION_GAP_MS))
+                || resumedSameActivity;
         if (fullNewSession) {
             boolean keepFallbackClass = !pkgChanged && !leftAppSinceEvent;
             startSession(pkg, now, true, keepFallbackClass, true);
         } else if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
                 && now - lastAppEventAt > 30_000L) {
-            // 同页面长时间静默后出现纯内容事件（如延迟弹窗广告）：仅重开事件扫描窗口，不启动 8 秒高频脉冲
+            // 同页面长时间静默后出现纯内容事件（如延迟弹窗广告）：仅重开事件扫描窗口，不启动高频脉冲
             startSession(pkg, now, true, true, false);
         }
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -566,7 +590,7 @@ public class SkipService extends AccessibilityService {
             }
             return;
         }
-        if (clickedThisSession) {
+        if (isSessionCompleted()) {
             return;
         }
         if (now - sessionStartedAt > SESSION_WINDOW_MS) {
@@ -597,6 +621,29 @@ public class SkipService extends AccessibilityService {
         startSession(pkg, now, resetClass, keepFallbackClass, true);
     }
 
+    private boolean supportsPopupClose(String pkg) {
+        return PKG_MAIMAI.equals(pkg);
+    }
+
+    private boolean isSessionCompleted() {
+        if (foregroundPackage == null) {
+            return true;
+        }
+        if (supportsPopupClose(foregroundPackage)) {
+            return popupClosedThisSession;
+        }
+        return splashSkippedThisSession;
+    }
+
+    private boolean isSplashLikeActivity(String cls) {
+        if (cls == null || cls.isEmpty()) {
+            return false;
+        }
+        String lower = cls.toLowerCase(Locale.ROOT);
+        return lower.contains("splash") || lower.contains("launchad")
+                || lower.contains("adactivity") || lower.contains("hotstartad");
+    }
+
     private void startSession(String pkg, long now, boolean resetClass, boolean keepFallbackClass, boolean startPulse) {
         String prevClass = foregroundClass;
         foregroundPackage = pkg;
@@ -613,13 +660,18 @@ public class SkipService extends AccessibilityService {
         scanCount = 0;
         actionAttempts = 0;
         gestureAttempts = 0;
+        popupActionAttempts = 0;
+        popupGestureAttempts = 0;
+        pendingTargetIsPopup = false;
         recorded = false;
-        clickedThisSession = false;
+        splashSkippedThisSession = false;
+        popupClosedThisSession = false;
+        lastEventSourceRoot = null;
         snapshotNodeCount = 0;
         lastScanAt = 0;
         handler.removeCallbacks(delayedScan);
         if (startPulse) {
-            // 启动前 8 秒内执行脉冲延迟扫描，覆盖延迟渲染的开屏广告
+            // 启动前 10 秒内执行脉冲延迟扫描，覆盖延迟渲染的开屏广告与悬浮弹窗
             handler.postDelayed(delayedScan, FIRST_DELAYED_SCAN_MS);
         }
         if (DEBUG) {
@@ -632,7 +684,10 @@ public class SkipService extends AccessibilityService {
         foregroundClass = null;
         inheritedClass = null;
         pulseActive = false;
-        clickedThisSession = true;
+        splashSkippedThisSession = true;
+        popupClosedThisSession = true;
+        pendingTargetIsPopup = false;
+        lastEventSourceRoot = null;
         handler.removeCallbacks(delayedScan);
     }
 
@@ -719,7 +774,7 @@ public class SkipService extends AccessibilityService {
     }
 
     private void scanInternal(long now, AccessibilityEvent triggerEvent) {
-        if (foregroundPackage == null || clickedThisSession) {
+        if (foregroundPackage == null || isSessionCompleted()) {
             return;
         }
         if (SkipRules.isExcluded(this, foregroundPackage, foregroundClass)) {
@@ -757,7 +812,9 @@ public class SkipService extends AccessibilityService {
         List<AccessibilityNodeInfo> roots = collectRoots(foregroundPackage, triggerEvent);
         if (roots.isEmpty()) {
             // 若本次会话已经执行过点击且前台窗口已切离该应用（例如广告 Activity finish 回桌面），立即收口计次并结束脉冲
-            if ((actionAttempts > 0 || gestureAttempts > 0) && now - lastActionClickAt >= 180L) {
+            if ((actionAttempts > 0 || gestureAttempts > 0
+                    || popupActionAttempts > 0 || popupGestureAttempts > 0)
+                    && now - lastActionClickAt >= 180L) {
                 String rawActivePkg = getRawActiveWindowPackage();
                 if (rawActivePkg != null && !foregroundPackage.equals(rawActivePkg)) {
                     recordOnce(foregroundPackage);
@@ -782,19 +839,28 @@ public class SkipService extends AccessibilityService {
         lastScanAt = now;
         scanCount++;
 
-        AccessibilityNodeInfo target = null;
+        boolean allowSplash = !splashSkippedThisSession;
+        boolean allowPopup = supportsPopupClose(foregroundPackage) && !popupClosedThisSession;
+        SkipMatcher.MatchResult match = null;
         for (AccessibilityNodeInfo root : roots) {
-            AccessibilityNodeInfo found = SkipMatcher.findSkipNode(root, screenWidth, screenHeight);
+            SkipMatcher.MatchResult found = SkipMatcher.findTarget(
+                    root, screenWidth, screenHeight, foregroundPackage, allowSplash, allowPopup);
             if (found != null) {
-                target = found;
-                break;
+                if (match == null || (!found.isPopup && match.isPopup)) {
+                    match = found;
+                }
+                if (!match.isPopup) {
+                    break;
+                }
             }
         }
+        AccessibilityNodeInfo target = match == null ? null : match.node;
         if (DEBUG) {
             if (target != null) {
                 Rect rb = new Rect();
                 target.getBoundsInScreen(rb);
-                Log.i(TAG, "HIT pkg=" + foregroundPackage + " text=" + target.getText()
+                Log.i(TAG, "HIT pkg=" + foregroundPackage + " mode=" + match.reason
+                        + " text=" + target.getText()
                         + " desc=" + target.getContentDescription()
                         + " id=" + target.getViewIdResourceName()
                         + " click=" + target.isClickable()
@@ -804,11 +870,27 @@ public class SkipService extends AccessibilityService {
                 Log.i(TAG, "MISS pkg=" + foregroundPackage + " scan=" + scanCount + " roots=" + roots.size());
             }
         }
+        if ((target == null || (match.isPopup && !pendingTargetIsPopup))
+                && (actionAttempts > 0 || gestureAttempts > 0)) {
+            splashSkippedThisSession = true;
+            actionAttempts = 0;
+            gestureAttempts = 0;
+            recordOnce(foregroundPackage);
+            if (target == null) {
+                if (isSessionCompleted()) {
+                    handler.removeCallbacks(delayedScan);
+                } else if (pulseActive && now - sessionStartedAt < PULSE_WINDOW_MS) {
+                    handler.removeCallbacks(delayedScan);
+                    handler.postDelayed(delayedScan, PULSE_INTERVAL_MS);
+                }
+                return;
+            }
+        }
         if (target == null) {
-            // 点击（ACTION_CLICK 或手势）后回查发现“跳过”按钮已消失，确认跳过完成并结束会话
-            if (actionAttempts > 0 || gestureAttempts > 0) {
+            if (pendingTargetIsPopup && (popupActionAttempts > 0 || popupGestureAttempts > 0)) {
+                popupClosedThisSession = true;
+                pendingTargetIsPopup = false;
                 recordOnce(foregroundPackage);
-                clickedThisSession = true;
                 handler.removeCallbacks(delayedScan);
                 return;
             }
@@ -821,39 +903,60 @@ public class SkipService extends AccessibilityService {
             return;
         }
         lastHitLabel = target.getText() == null
-                ? (target.getContentDescription() == null ? "?" : target.getContentDescription().toString())
+                ? (target.getContentDescription() == null
+                ? (match.isPopup ? "悬浮弹窗关闭" : "?")
+                : target.getContentDescription().toString())
                 : target.getText().toString();
         SkipState.lastScan = foregroundPackage + " 会话#" + sessionIndex + " 第" + scanCount
                 + "次扫描：命中 " + lastHitLabel;
 
+        pendingTargetIsPopup = match.isPopup;
         String skipped = foregroundPackage;
-        int result = click(target);
+        int result = click(target, match.isPopup);
         if (result == CLICK_NONE) {
             return;
         }
         if (result == CLICK_ACTION) {
-            actionAttempts++;
+            if (match.isPopup) {
+                popupActionAttempts++;
+            } else {
+                actionAttempts++;
+            }
             lastActionClickAt = now;
             recordOnce(skipped);
-            // 不立即锁死 clickedThisSession：320ms 后回查一次，若广告 SDK 忽略了 ACTION_CLICK 则自动降级为手势坐标点击
+            // 240ms 后回查一次，若广告/弹窗 SDK 忽略了 ACTION_CLICK 则自动降级为手势坐标点击
             handler.removeCallbacks(delayedScan);
             handler.postDelayed(delayedScan, ACTION_VERIFY_MS);
             return;
         }
         // 手势是异步的：更新防抖时间以免切换动画中重复触发点穿首页，完成后由回调与补扫确认
-        gestureAttempts++;
         lastActionClickAt = now;
-        if (gestureAttempts >= MAX_GESTURE_ATTEMPTS) {
-            recordOnce(skipped);
-            clickedThisSession = true;
-            handler.removeCallbacks(delayedScan);
+        if (match.isPopup) {
+            popupGestureAttempts++;
+            if (popupGestureAttempts >= MAX_POPUP_GESTURE_ATTEMPTS) {
+                recordOnce(skipped);
+                popupClosedThisSession = true;
+                pendingTargetIsPopup = false;
+                handler.removeCallbacks(delayedScan);
+            }
+        } else {
+            gestureAttempts++;
+            if (gestureAttempts >= MAX_GESTURE_ATTEMPTS) {
+                recordOnce(skipped);
+                splashSkippedThisSession = true;
+                pendingTargetIsPopup = false;
+                if (isSessionCompleted()) {
+                    handler.removeCallbacks(delayedScan);
+                }
+            }
         }
     }
 
     /**
      * 收集当前前台包名下的所有有效窗口根节点。
      * 按系统 Z-order 从上到下优先收集 getWindows()（使高层开屏浮层优先于底层主页面），
-     * 再以 getRootInActiveWindow() 与 event.getSource() 回溯兜底。
+     * 并始终合并 event.getSource() 回溯根（绕过 HyperOS 动画窗切换时的 wait for adding window timeout），
+     * 延迟扫描时用刷新后的 lastEventSourceRoot 兜底。
      */
     private List<AccessibilityNodeInfo> collectRoots(String pkg, AccessibilityEvent triggerEvent) {
         List<AccessibilityNodeInfo> roots = new ArrayList<>(4);
@@ -884,19 +987,19 @@ public class SkipService extends AccessibilityService {
             }
         } catch (Throwable ignored) {
         }
-        List<AccessibilityNodeInfo> mine = new ArrayList<>(roots.size());
+        List<AccessibilityNodeInfo> mine = new ArrayList<>(roots.size() + 1);
         for (AccessibilityNodeInfo root : roots) {
             CharSequence rootPkg = root.getPackageName();
             if (pkg != null && rootPkg != null && pkg.equals(rootPkg.toString())) {
                 mine.add(root);
             }
         }
-        if (mine.isEmpty() && triggerEvent != null) {
+        if (triggerEvent != null) {
             try {
                 AccessibilityNodeInfo src = triggerEvent.getSource();
                 if (src != null) {
                     AccessibilityNodeInfo top = src;
-                    for (int i = 0; i < 30; i++) {
+                    for (int i = 0; i < 40; i++) {
                         AccessibilityNodeInfo p = top.getParent();
                         if (p == null) {
                             break;
@@ -905,10 +1008,28 @@ public class SkipService extends AccessibilityService {
                     }
                     CharSequence topPkg = top.getPackageName();
                     if (pkg != null && topPkg != null && pkg.equals(topPkg.toString()) && isValidRoot(top)) {
-                        mine.add(top);
+                        lastEventSourceRoot = top;
+                        if (!containsSameRoot(mine, top)) {
+                            mine.add(0, top);
+                        }
                     }
                 }
             } catch (Throwable ignored) {
+            }
+        } else if (lastEventSourceRoot != null) {
+            try {
+                if (lastEventSourceRoot.refresh()) {
+                    CharSequence cachedPkg = lastEventSourceRoot.getPackageName();
+                    if (pkg != null && cachedPkg != null && pkg.equals(cachedPkg.toString())
+                            && isValidRoot(lastEventSourceRoot)
+                            && !containsSameRoot(mine, lastEventSourceRoot)) {
+                        mine.add(0, lastEventSourceRoot);
+                    }
+                } else {
+                    lastEventSourceRoot = null;
+                }
+            } catch (Throwable ignored) {
+                lastEventSourceRoot = null;
             }
         }
         return mine;
@@ -923,23 +1044,34 @@ public class SkipService extends AccessibilityService {
         return false;
     }
 
-    private int click(AccessibilityNodeInfo node) {
-        // 若此前已尝试过 ACTION_CLICK 但“跳过”节点仍在，说明该广告 SDK 要求真实触摸坐标，直接走手势点击
-        if (actionAttempts == 0) {
+    private int click(AccessibilityNodeInfo node, boolean isPopup) {
+        int currentActionAttempts = isPopup ? popupActionAttempts : actionAttempts;
+        // 若此前已尝试过 ACTION_CLICK 但“跳过/关闭”节点仍在，说明该 SDK 要求真实触摸坐标，直接走手势点击
+        if (currentActionAttempts == 0) {
             AccessibilityNodeInfo cur = node;
+            Rect nodeBounds = new Rect();
+            node.getBoundsInScreen(nodeBounds);
             Rect cb = new Rect();
             for (int depth = 0; depth < 4 && cur != null; depth++) {
                 if (depth > 0 && screenWidth > 0 && screenHeight > 0) {
                     cur.getBoundsInScreen(cb);
-                    // 防止向上回溯到半屏/全屏的广告海报容器导致误点广告
-                    if (cb.width() > screenWidth / 2 || cb.height() > screenHeight / 8) {
-                        break;
+                    if (isPopup) {
+                        int maxW = Math.max((int) (nodeBounds.width() * 1.8f), (int) (screenWidth * 0.12f));
+                        int maxH = Math.max((int) (nodeBounds.height() * 1.8f), (int) (screenHeight * 0.06f));
+                        if (cb.width() > maxW || cb.height() > maxH) {
+                            break;
+                        }
+                    } else {
+                        // 防止向上回溯到半屏/全屏的广告海报容器导致误点广告
+                        if (cb.width() > screenWidth / 2 || cb.height() > screenHeight / 8) {
+                            break;
+                        }
                     }
                 }
                 if (cur.isClickable() && cur.isEnabled()) {
                     if (cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         if (DEBUG) {
-                            Log.i(TAG, "click-node depth=" + depth + " cls=" + cur.getClassName());
+                            Log.i(TAG, "click-node depth=" + depth + " popup=" + isPopup + " cls=" + cur.getClassName());
                         }
                         return CLICK_ACTION;
                     }
@@ -953,7 +1085,7 @@ public class SkipService extends AccessibilityService {
             }
         }
         if (DEBUG) {
-            Log.i(TAG, "click-node skipped/failed, fallback to gesture");
+            Log.i(TAG, "click-node skipped/failed, fallback to gesture popup=" + isPopup);
         }
         return gestureTap(node) ? CLICK_GESTURE : CLICK_NONE;
     }
@@ -980,9 +1112,18 @@ public class SkipService extends AccessibilityService {
                     if (foregroundPackage == null) {
                         return;
                     }
-                    if (gestureAttempts >= MAX_GESTURE_ATTEMPTS) {
+                    if (pendingTargetIsPopup) {
+                        if (popupGestureAttempts >= MAX_POPUP_GESTURE_ATTEMPTS) {
+                            recordOnce(foregroundPackage);
+                            popupClosedThisSession = true;
+                            pendingTargetIsPopup = false;
+                        } else {
+                            handler.removeCallbacks(delayedScan);
+                            handler.postDelayed(delayedScan, GESTURE_RETRY_MS);
+                        }
+                    } else if (gestureAttempts >= MAX_GESTURE_ATTEMPTS) {
                         recordOnce(foregroundPackage);
-                        clickedThisSession = true;
+                        splashSkippedThisSession = true;
                     } else {
                         // 回查一次：广告还在就再点，消失则结束
                         handler.removeCallbacks(delayedScan);
